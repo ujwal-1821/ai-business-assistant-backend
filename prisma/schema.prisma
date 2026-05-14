@@ -1,0 +1,483 @@
+// =============================================================================
+// PRISMA SCHEMA — AI Business Assistant Platform
+// =============================================================================
+// Architecture Decision:
+//   - All entities carry externalId + externalSource fields so that data
+//     synced from Shopify, Medusa, or any future integration can always be
+//     traced back to its origin WITHOUT coupling the core schema to any
+//     specific platform.
+//   - Analytics and Predictions are kept separate from operational data
+//     so the AI module never touches raw transactional tables directly.
+//   - Soft-delete (deletedAt) is used on user-facing entities to preserve
+//     referential integrity and audit history.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ============================================================
+// ROLES & USERS
+// ============================================================
+
+model Role {
+  id          String   @id @default(cuid())
+  name        String   @unique              // e.g. "admin", "manager", "viewer"
+  permissions String[]                      // granular permission strings: ["products:read", "orders:write"]
+  users       User[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("roles")
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+}
+
+model User {
+  id           String     @id @default(cuid())
+  email        String     @unique
+  password     String
+  firstName    String
+  lastName     String
+  status       UserStatus @default(ACTIVE)
+  roleId       String
+  role         Role       @relation(fields: [roleId], references: [id])
+  refreshToken String?    // hashed refresh token — rotated on each use
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  deletedAt    DateTime?  // soft delete
+
+  @@map("users")
+}
+
+// ============================================================
+// PRODUCTS
+// ============================================================
+
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+model Product {
+  id             String             @id @default(cuid())
+  title          String
+  description    String?
+  slug           String             @unique
+  status         ProductStatus      @default(DRAFT)
+  images         Json?              // [{ url, alt, position }]
+  tags           String[]
+  categoryId     String?
+  category       Category?          @relation(fields: [categoryId], references: [id])
+  variants       Variant[]
+  collections    CollectionProduct[]
+  // Integration traceability — never hard-couple to a specific platform
+  externalId     String?
+  externalSource String?            // "shopify" | "medusa" | "manual"
+  metadata       Json?              // platform-specific extra data
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  deletedAt      DateTime?
+
+  @@index([status])
+  @@index([categoryId])
+  @@index([externalSource, externalId])
+  @@map("products")
+}
+
+model Variant {
+  id             String      @id @default(cuid())
+  productId      String
+  product        Product     @relation(fields: [productId], references: [id])
+  title          String
+  sku            String      @unique
+  barcode        String?
+  price          Decimal     @db.Decimal(10, 2)
+  comparePrice   Decimal?    @db.Decimal(10, 2)
+  costPrice      Decimal?    @db.Decimal(10, 2)
+  weight         Float?
+  weightUnit     String?     @default("kg")
+  options        Json?       // { "Size": "M", "Color": "Blue" }
+  images         Json?
+  externalId     String?
+  externalSource String?
+  inventory      Inventory[]
+  orderItems     OrderItem[]
+  batches        Batch[]
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+  deletedAt      DateTime?
+
+  @@index([productId])
+  @@index([sku])
+  @@map("variants")
+}
+
+// ============================================================
+// CATEGORIES (tree structure via self-referential parent)
+// ============================================================
+
+model Category {
+  id          String     @id @default(cuid())
+  name        String
+  slug        String     @unique
+  description String?
+  image       String?
+  parentId    String?
+  parent      Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children    Category[] @relation("CategoryTree")
+  products    Product[]
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  @@map("categories")
+}
+
+// ============================================================
+// COLLECTIONS (manual product groupings, e.g. "Summer Sale")
+// ============================================================
+
+model Collection {
+  id          String             @id @default(cuid())
+  name        String
+  slug        String             @unique
+  description String?
+  image       String?
+  isActive    Boolean            @default(true)
+  products    CollectionProduct[]
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  @@map("collections")
+}
+
+// Explicit join table with position for ordered collections
+model CollectionProduct {
+  collectionId String
+  productId    String
+  position     Int        @default(0)
+  collection   Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  product      Product    @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([collectionId, productId])
+  @@map("collection_products")
+}
+
+// ============================================================
+// INVENTORY
+// ============================================================
+
+enum MovementType {
+  RESTOCK
+  SALE
+  RETURN
+  ADJUSTMENT
+  TRANSFER_IN
+  TRANSFER_OUT
+  DAMAGE
+  EXPIRED
+}
+
+model Warehouse {
+  id        String      @id @default(cuid())
+  name      String
+  code      String      @unique
+  address   Json?
+  isActive  Boolean     @default(true)
+  inventory Inventory[]
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  @@map("warehouses")
+}
+
+// One record per variant+warehouse combination
+model Inventory {
+  id           String              @id @default(cuid())
+  variantId    String
+  variant      Variant             @relation(fields: [variantId], references: [id])
+  warehouseId  String
+  warehouse    Warehouse           @relation(fields: [warehouseId], references: [id])
+  quantity     Int                 @default(0)             // available quantity
+  reservedQty  Int                 @default(0)             // reserved for pending orders
+  reorderLevel Int                 @default(0)             // trigger low-stock alert below this
+  reorderQty   Int                 @default(0)             // suggested reorder amount
+  movements    InventoryMovement[]
+  updatedAt    DateTime            @updatedAt
+
+  @@unique([variantId, warehouseId])
+  @@index([quantity])
+  @@map("inventory")
+}
+
+// Full audit trail of every stock change
+model InventoryMovement {
+  id          String       @id @default(cuid())
+  inventoryId String
+  inventory   Inventory    @relation(fields: [inventoryId], references: [id])
+  type        MovementType
+  quantity    Int          // positive = inbound, negative = outbound
+  reference   String?      // order ID, PO number, transfer ID, etc.
+  notes       String?
+  performedBy String?      // userId — denormalised to preserve history after user deletion
+  batchId     String?
+  batch       Batch?       @relation(fields: [batchId], references: [id])
+  createdAt   DateTime     @default(now())
+
+  @@index([inventoryId])
+  @@index([type])
+  @@index([createdAt])
+  @@map("inventory_movements")
+}
+
+// Batch/lot tracking with expiry support
+model Batch {
+  id                String              @id @default(cuid())
+  variantId         String
+  variant           Variant             @relation(fields: [variantId], references: [id])
+  batchNumber       String
+  quantity          Int                 @default(0)
+  expiryDate        DateTime?
+  manufacturingDate DateTime?
+  notes             String?
+  movements         InventoryMovement[]
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  @@unique([variantId, batchNumber])
+  @@index([expiryDate])
+  @@map("batches")
+}
+
+// ============================================================
+// CUSTOMERS
+// ============================================================
+
+model Customer {
+  id             String    @id @default(cuid())
+  email          String    @unique
+  firstName      String
+  lastName       String
+  phone          String?
+  addresses      Json?     // [{ line1, city, country, isDefault }]
+  tags           String[]
+  totalOrders    Int       @default(0)
+  totalSpent     Decimal   @default(0) @db.Decimal(10, 2)
+  externalId     String?
+  externalSource String?
+  metadata       Json?
+  orders         Order[]
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  deletedAt      DateTime?
+
+  @@index([email])
+  @@index([externalSource, externalId])
+  @@map("customers")
+}
+
+// ============================================================
+// ORDERS
+// ============================================================
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  REFUNDED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  PARTIALLY_PAID
+  REFUNDED
+  FAILED
+}
+
+model Order {
+  id              String        @id @default(cuid())
+  orderNumber     String        @unique
+  customerId      String?
+  customer        Customer?     @relation(fields: [customerId], references: [id])
+  status          OrderStatus   @default(PENDING)
+  paymentStatus   PaymentStatus @default(PENDING)
+  currency        String        @default("USD")
+  subtotal        Decimal       @db.Decimal(10, 2)
+  taxAmount       Decimal       @default(0) @db.Decimal(10, 2)
+  shippingAmount  Decimal       @default(0) @db.Decimal(10, 2)
+  discountAmount  Decimal       @default(0) @db.Decimal(10, 2)
+  total           Decimal       @db.Decimal(10, 2)
+  shippingAddress Json?
+  billingAddress  Json?
+  notes           String?
+  items           OrderItem[]
+  externalId      String?
+  externalSource  String?       // "shopify" | "medusa" | "manual"
+  metadata        Json?
+  placedAt        DateTime      @default(now())
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([status])
+  @@index([paymentStatus])
+  @@index([customerId])
+  @@index([externalSource, externalId])
+  @@index([placedAt])
+  @@map("orders")
+}
+
+model OrderItem {
+  id         String   @id @default(cuid())
+  orderId    String
+  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variantId  String
+  variant    Variant  @relation(fields: [variantId], references: [id])
+  title      String   // snapshot: product + variant title at time of order
+  sku        String   // snapshot: SKU at time of order
+  quantity   Int
+  unitPrice  Decimal  @db.Decimal(10, 2)
+  totalPrice Decimal  @db.Decimal(10, 2)
+  metadata   Json?
+
+  @@index([orderId])
+  @@index([variantId])
+  @@map("order_items")
+}
+
+// ============================================================
+// ANALYTICS
+// Architecture Decision:
+//   The Analytics module pre-computes aggregate metrics and stores
+//   them here as time-series snapshots. The AI module then reads
+//   these computed values to generate insights — it NEVER performs
+//   raw SQL aggregations itself. This keeps the AI module lightweight
+//   and the analytics auditable.
+// ============================================================
+
+model Analytics {
+  id             String   @id @default(cuid())
+  date           DateTime @db.Date              // daily granularity
+  metricType     String                         // "sales" | "orders" | "inventory" | "customers"
+  metricKey      String                         // "total_revenue" | "order_count" | "new_customers"
+  value          Float
+  dimensionKey   String?                        // optional grouping: "category" | "product" | "region"
+  dimensionValue String?                        // value of that dimension
+  metadata       Json?
+  createdAt      DateTime @default(now())
+
+  @@unique([date, metricType, metricKey, dimensionKey, dimensionValue])
+  @@index([date])
+  @@index([metricType, metricKey])
+  @@map("analytics")
+}
+
+// AI-generated predictions stored separately from raw analytics
+model Prediction {
+  id         String    @id @default(cuid())
+  type       String    // "reorder_suggestion" | "sales_forecast" | "low_stock_alert"
+  entityType String?   // "product" | "variant" | "category"
+  entityId   String?
+  prediction Json      // structured result — schema varies by type
+  confidence Float?    // 0-1 confidence score from the model
+  validUntil DateTime?
+  isRead     Boolean   @default(false)
+  createdAt  DateTime  @default(now())
+
+  @@index([type])
+  @@index([entityType, entityId])
+  @@index([isRead])
+  @@map("predictions")
+}
+
+// ============================================================
+// NOTIFICATIONS
+// ============================================================
+
+enum NotificationChannel {
+  EMAIL
+  PUSH
+  IN_APP
+  WEBHOOK
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+  READ
+}
+
+model Notification {
+  id        String              @id @default(cuid())
+  userId    String
+  type      String              // "low_stock" | "order_placed" | "report_ready" | "ai_insight"
+  channel   NotificationChannel
+  status    NotificationStatus  @default(PENDING)
+  title     String
+  body      String
+  data      Json?               // additional context for the notification
+  sentAt    DateTime?
+  readAt    DateTime?
+  createdAt DateTime            @default(now())
+
+  @@index([userId])
+  @@index([status])
+  @@index([type])
+  @@map("notifications")
+}
+
+// ============================================================
+// INTEGRATION SYNC LOG
+// Architecture Decision:
+//   Every sync run (manual or queued) writes a log record so we can
+//   audit exactly when data was fetched from Shopify/Medusa, how many
+//   records were created/updated/errored, and how long the sync took.
+//   This makes the platform observable without relying on external APM.
+// ============================================================
+
+enum SyncStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  PARTIAL    // completed but with some errors
+  FAILED
+}
+
+enum SyncEntity {
+  PRODUCTS
+  ORDERS
+  CUSTOMERS
+  ALL
+}
+
+model IntegrationSyncLog {
+  id          String     @id @default(cuid())
+  source      String     // "shopify" | "medusa"
+  entity      SyncEntity
+  status      SyncStatus @default(PENDING)
+  created     Int        @default(0)
+  updated     Int        @default(0)
+  errors      Int        @default(0)
+  errorDetail Json?      // array of { id, message } for failed records
+  startedAt   DateTime   @default(now())
+  completedAt DateTime?
+  triggeredBy String     @default("manual") // "manual" | "queue" | "webhook"
+
+  @@index([source])
+  @@index([status])
+  @@index([startedAt])
+  @@map("integration_sync_logs")
+}
